@@ -178,6 +178,27 @@ def login(driver: webdriver.Chrome, wait: WebDriverWait, account: str, password:
     verify_logged_in(driver)
 
 
+def load_session_cookies(driver: webdriver.Chrome, cookie_header: str) -> None:
+    """Reuse a session from a browser where the login was already done.
+
+    Logging in from CI looks like a new device every run (fresh VM, new IP),
+    which makes Bahamut ask for a code sent by email. Injecting the cookies of
+    an already-verified session skips the login page entirely. cookie_header
+    is "name=value; name2=value2", e.g. "BAHAID=...; BAHARUNE=...".
+    """
+    # Selenium can only set cookies for the domain of the page that's open.
+    driver.get(SIGNIN_API + "?action=2")
+    for part in cookie_header.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if not sep or not name:
+            continue
+        driver.add_cookie({
+            "name": name, "value": value, "domain": ".gamer.com.tw",
+            "path": "/", "secure": True,
+        })
+    verify_logged_in(driver)
+
+
 def daily_signin(driver: webdriver.Chrome) -> None:
     """Claim the daily sign-in reward and fail unless it is recorded."""
     # The www homepage now sits behind Cloudflare's "Verify you are human"
@@ -207,16 +228,20 @@ def save_screenshot(driver: webdriver.Chrome) -> None:
 
 
 def main() -> int:
+    cookies = os.getenv("BAHA_COOKIES", "").strip()
     account = os.getenv("BAHA_ACCOUNT")
     password = os.getenv("BAHA_PASSWORD")
-    if not account or not password:
-        log.error("BAHA_ACCOUNT and BAHA_PASSWORD must be set")
+    if not cookies and not (account and password):
+        log.error("Set BAHA_COOKIES, or BAHA_ACCOUNT and BAHA_PASSWORD")
         return 1
 
     driver = build_driver()
     try:
-        wait = WebDriverWait(driver, WAIT_TIMEOUT)
-        login(driver, wait, account, password)
+        if cookies:
+            log.info("Using saved session cookies")
+            load_session_cookies(driver, cookies)
+        else:
+            login(driver, WebDriverWait(driver, WAIT_TIMEOUT), account, password)
         daily_signin(driver)
         return 0
     except (LoginError, SigninError) as e:
