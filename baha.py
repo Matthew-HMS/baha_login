@@ -229,6 +229,9 @@ def save_screenshot(driver: webdriver.Chrome) -> None:
 
 def main() -> int:
     cookies = os.getenv("BAHA_COOKIES", "").strip()
+    if not cookies and all(os.getenv(name) for name in SESSION_COOKIES):
+        # Or one secret per cookie: BAHAID and BAHARUNE.
+        cookies = "; ".join(f"{name}={os.getenv(name).strip()}" for name in SESSION_COOKIES)
     account = os.getenv("BAHA_ACCOUNT")
     password = os.getenv("BAHA_PASSWORD")
     if not cookies and not (account and password):

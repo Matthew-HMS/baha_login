@@ -33,6 +33,8 @@ jobs:
         BAHA_ACCOUNT: ${{ secrets.BAHA_ACCOUNT }}
         BAHA_PASSWORD: ${{ secrets.BAHA_PASSWORD }}
         BAHA_COOKIES: ${{ secrets.BAHA_COOKIES }}
+        BAHAID: ${{ secrets.BAHAID }}
+        BAHARUNE: ${{ secrets.BAHARUNE }}
 
     - name: Upload Failure Screenshot
       if: failure()
