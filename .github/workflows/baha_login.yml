@@ -35,6 +35,20 @@ jobs:
         BAHA_COOKIES: ${{ secrets.BAHA_COOKIES }}
         BAHAID: ${{ secrets.BAHAID }}
         BAHARUNE: ${{ secrets.BAHARUNE }}
+        BAHA_COOKIE_OUT: ${{ runner.temp }}/baharune
+
+    # Bahamut rotates the BAHARUNE session cookie; store the new value so the
+    # next run doesn't present a replaced one. Needs a fine-grained PAT with
+    # "Secrets: read and write" on this repo, saved as the SECRETS_PAT secret.
+    - name: Save Refreshed Session Cookie
+      env:
+        GH_TOKEN: ${{ secrets.SECRETS_PAT }}
+      run: |
+        f="$RUNNER_TEMP/baharune"
+        if [ ! -s "$f" ]; then echo "Cookie unchanged"; exit 0; fi
+        if [ -z "$GH_TOKEN" ]; then echo "::warning::BAHARUNE changed but SECRETS_PAT is not set"; exit 0; fi
+        gh secret set BAHARUNE --repo "${{ github.repository }}" < "$f"
+        echo "BAHARUNE secret updated"
 
     - name: Upload Failure Screenshot
       if: failure()

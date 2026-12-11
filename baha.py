@@ -41,7 +41,7 @@ const status = async () =>
 (async () => {
   const before = await status();
   let post = null, after = before;
-  if (before.error || before.data.signin != 1) {
+  if (!before.error && before.data.signin != 1) {
     const token = Array.from(crypto.getRandomValues(new Uint8Array(8)),
       b => b.toString(16).padStart(2, "0")).join("");
     document.cookie = `ckBahamutCsrfToken=${token}; domain=.gamer.com.tw; path=/; secure`;
@@ -211,6 +211,12 @@ def daily_signin(driver: webdriver.Chrome) -> None:
     for step in ("before", "post", "after"):
         log.info("signin %s: %s", step, json.dumps(result.get(step), ensure_ascii=False))
 
+    if result["before"].get("error", {}).get("status") == "NO_LOGIN":
+        raise LoginError(
+            "Bahamut rejected the saved session (401 NO_LOGIN): it expired or was"
+            " replaced. Copy fresh BAHAID/BAHARUNE cookies into the secrets."
+        )
+
     # The final status check is the source of truth: the POST can come back
     # with an "error" whose message is really a notice (e.g. "簽到 + 100 巴幣").
     after = result["after"]
@@ -221,6 +227,23 @@ def daily_signin(driver: webdriver.Chrome) -> None:
         "completed" if result["post"] else "already done today",
         after["data"].get("days"),
     )
+
+
+def save_refreshed_cookie(driver: webdriver.Chrome, old_value: str) -> None:
+    """Write BAHARUNE to BAHA_COOKIE_OUT if Bahamut rotated it during the run.
+
+    The workflow then stores it back in the BAHARUNE secret, so the next run
+    starts from the current session instead of a replaced (rejected) one.
+    """
+    out = os.getenv("BAHA_COOKIE_OUT")
+    if not out:
+        return
+    cookies = {c["name"]: c["value"] for c in driver.get_cookies()}
+    new_value = cookies.get("BAHARUNE")
+    if new_value and new_value != old_value:
+        with open(out, "w") as f:
+            f.write(new_value)
+        log.info("BAHARUNE was refreshed; saved it for the secret update")
 
 
 def save_screenshot(driver: webdriver.Chrome) -> None:
@@ -251,6 +274,7 @@ def main() -> int:
         else:
             login(driver, WebDriverWait(driver, WAIT_TIMEOUT), account, password)
         daily_signin(driver)
+        save_refreshed_cookie(driver, (os.getenv("BAHARUNE") or "").strip())
         return 0
     except (LoginError, SigninError) as e:
         log.error("%s (url: %s)", e, driver.current_url)
