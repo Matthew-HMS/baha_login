@@ -5,6 +5,7 @@ variables, then claims the daily sign-in reward (每日簽到). Designed to run
 headless in CI (e.g. GitHub Actions).
 """
 
+import json
 import logging
 import os
 import sys
@@ -29,32 +30,30 @@ SIGNIN_API = "https://api.gamer.com.tw/user/v1/signin.php"
 
 # Runs on an api.gamer.com.tw page (so it carries the session cookies): check
 # today's sign-in, sign in if needed, then re-check. Mirrors what signin.js
-# does when you click 每日簽到, with Bahamut.Csrf from csrf.js inlined: a
-# random 16-hex token sent both as a cookie and as a header.
+# does when you click 每日簽到 (urlencoded body), with Bahamut.Csrf from
+# csrf.js inlined: a random 16-hex token sent both as a cookie and as a header.
+# Returns every raw response so Python can decide, and log, what happened.
 SIGNIN_SCRIPT = """
 const done = arguments[arguments.length - 1];
 const url = arguments[0];
 const status = async () =>
   (await fetch(url + "?action=2", {credentials: "include"})).json();
 (async () => {
-  let s = await status();
-  if (s.error) return done({error: s.error.message});
-  const already = s.data.signin == 1;
-  if (!already) {
+  const before = await status();
+  let post = null, after = before;
+  if (before.error || before.data.signin != 1) {
     const token = Array.from(crypto.getRandomValues(new Uint8Array(8)),
       b => b.toString(16).padStart(2, "0")).join("");
     document.cookie = `ckBahamutCsrfToken=${token}; domain=.gamer.com.tw; path=/; secure`;
-    const body = new FormData();
+    const body = new URLSearchParams();
     body.append("action", 1);
-    const r = await (await fetch(url, {
+    post = await (await fetch(url, {
       method: "POST", body, headers: {"X-Bahamut-Csrf-Token": token}, credentials: "include",
     })).json();
-    if (r.error) return done({error: r.error.message});
-    s = await status();
-    if (s.error) return done({error: s.error.message});
+    after = await status();
   }
-  done({signin: s.data.signin, days: s.data.days, already});
-})().catch(e => done({error: String(e)}));
+  done({before, post, after});
+})().catch(e => done({exception: String(e)}));
 """
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -207,14 +206,20 @@ def daily_signin(driver: webdriver.Chrome) -> None:
     driver.get(SIGNIN_API + "?action=2")
     driver.set_script_timeout(WAIT_TIMEOUT)
     result = driver.execute_async_script(SIGNIN_SCRIPT, SIGNIN_API)
-    if result.get("error"):
-        raise SigninError(f"Daily sign-in failed: {result['error']}")
-    if result.get("signin") != 1:
-        raise SigninError(f"Daily sign-in not recorded: {result}")
+    if result.get("exception"):
+        raise SigninError(f"Sign-in script failed: {result['exception']}")
+    for step in ("before", "post", "after"):
+        log.info("signin %s: %s", step, json.dumps(result.get(step), ensure_ascii=False))
+
+    # The final status check is the source of truth: the POST can come back
+    # with an "error" whose message is really a notice (e.g. "簽到 + 100 巴幣").
+    after = result["after"]
+    if after.get("error") or after.get("data", {}).get("signin") != 1:
+        raise SigninError("Daily sign-in not recorded (see the responses above)")
     log.info(
         "Daily sign-in %s (%s consecutive days)",
-        "already done today" if result["already"] else "completed",
-        result.get("days"),
+        "completed" if result["post"] else "already done today",
+        after["data"].get("days"),
     )
 
 
