@@ -27,6 +27,16 @@ LOGIN_TIMEOUT = 30
 SESSION_COOKIES = ("BAHAID", "BAHARUNE")
 SCREENSHOT_PATH = "failure.png"
 SIGNIN_API = "https://api.gamer.com.tw/user/v1/signin.php"
+# BAHARUNE is a short-lived session cookie (about a day). With 保持登入狀態
+# ticked, the browser also holds a long-lived cookie that the site uses to issue
+# a new BAHARUNE when a page loads. When the session is rejected, open these
+# pages so the server can do that, then retry. www is left out: CI gets a
+# Cloudflare challenge there.
+RENEW_PAGES = (
+    "https://home.gamer.com.tw/",
+    "https://user.gamer.com.tw/",
+    "https://forum.gamer.com.tw/",
+)
 
 # Runs on an api.gamer.com.tw page (so it carries the session cookies): check
 # today's sign-in, sign in if needed, then re-check. Mirrors what signin.js
@@ -187,6 +197,7 @@ def load_session_cookies(driver: webdriver.Chrome, cookie_header: str) -> None:
     """
     # Selenium can only set cookies for the domain of the page that's open.
     driver.get(SIGNIN_API + "?action=2")
+    names = []
     for part in cookie_header.split(";"):
         name, sep, value = part.strip().partition("=")
         if not sep or not name:
@@ -195,14 +206,13 @@ def load_session_cookies(driver: webdriver.Chrome, cookie_header: str) -> None:
             "name": name, "value": value, "domain": ".gamer.com.tw",
             "path": "/", "secure": True,
         })
+        names.append(name)
+    log.info("Loaded %d cookies: %s", len(names), ", ".join(names))
     verify_logged_in(driver)
 
 
-def daily_signin(driver: webdriver.Chrome) -> None:
-    """Claim the daily sign-in reward and fail unless it is recorded."""
-    # The www homepage now sits behind Cloudflare's "Verify you are human"
-    # challenge on CI runners, but the API host does not, so work from there.
-    log.info("Opening sign-in API")
+def run_signin_script(driver: webdriver.Chrome) -> dict:
+    """Run SIGNIN_SCRIPT on the API host and log every raw response."""
     driver.get(SIGNIN_API + "?action=2")
     driver.set_script_timeout(WAIT_TIMEOUT)
     result = driver.execute_async_script(SIGNIN_SCRIPT, SIGNIN_API)
@@ -210,11 +220,48 @@ def daily_signin(driver: webdriver.Chrome) -> None:
         raise SigninError(f"Sign-in script failed: {result['exception']}")
     for step in ("before", "post", "after"):
         log.info("signin %s: %s", step, json.dumps(result.get(step), ensure_ascii=False))
+    return result
 
-    if result["before"].get("error", {}).get("status") == "NO_LOGIN":
+
+def session_rejected(result: dict) -> bool:
+    return result["before"].get("error", {}).get("status") == "NO_LOGIN"
+
+
+def renew_session(driver: webdriver.Chrome) -> None:
+    """Load ordinary pages so the site can trade the keep-login cookie for a new session."""
+    for url in RENEW_PAGES:
+        old = driver.get_cookie("BAHARUNE")
+        try:
+            driver.get(url)
+            WebDriverWait(driver, WAIT_TIMEOUT).until(
+                lambda d: d.execute_script("return document.readyState") == "complete"
+            )
+        except (TimeoutException, WebDriverException) as e:
+            log.warning("Could not load %s: %s", url, e.__class__.__name__)
+            continue
+        new = driver.get_cookie("BAHARUNE")
+        changed = (old or {}).get("value") != (new or {}).get("value")
+        log.info("Opened %s (title %r), BAHARUNE %s", url, driver.title,
+                 "renewed" if changed else "unchanged")
+        if changed:
+            return
+
+
+def daily_signin(driver: webdriver.Chrome) -> None:
+    """Claim the daily sign-in reward and fail unless it is recorded."""
+    # The www homepage now sits behind Cloudflare's "Verify you are human"
+    # challenge on CI runners, but the API host does not, so work from there.
+    log.info("Opening sign-in API")
+    result = run_signin_script(driver)
+    if session_rejected(result):
+        log.info("Session rejected (401 NO_LOGIN); trying to renew it")
+        renew_session(driver)
+        result = run_signin_script(driver)
+    if session_rejected(result):
         raise LoginError(
-            "Bahamut rejected the saved session (401 NO_LOGIN): it expired or was"
-            " replaced. Copy fresh BAHAID/BAHARUNE cookies into the secrets."
+            "Bahamut rejected the saved session (401 NO_LOGIN) and it could not be"
+            " renewed. Log in again with 保持登入狀態 ticked and copy all"
+            " gamer.com.tw cookies into the BAHA_COOKIES secret."
         )
 
     # The final status check is the source of truth: the POST can come back
@@ -229,21 +276,30 @@ def daily_signin(driver: webdriver.Chrome) -> None:
     )
 
 
-def save_refreshed_cookie(driver: webdriver.Chrome, old_value: str) -> None:
-    """Write BAHARUNE to BAHA_COOKIE_OUT if Bahamut rotated it during the run.
+def save_cookies(driver: webdriver.Chrome, old_header: str) -> None:
+    """Write the browser's gamer.com.tw cookies to BAHA_COOKIE_OUT if they changed.
 
-    The workflow then stores it back in the BAHARUNE secret, so the next run
-    starts from the current session instead of a replaced (rejected) one.
+    The workflow stores the file in the BAHA_COOKIES secret, so the next run
+    starts from the renewed session rather than the expired one.
     """
     out = os.getenv("BAHA_COOKIE_OUT")
     if not out:
         return
-    cookies = {c["name"]: c["value"] for c in driver.get_cookies()}
-    new_value = cookies.get("BAHARUNE")
-    if new_value and new_value != old_value:
-        with open(out, "w") as f:
-            f.write(new_value)
-        log.info("BAHARUNE was refreshed; saved it for the secret update")
+    try:
+        jar = {c["name"]: c["value"] for c in driver.get_cookies()
+               if c.get("domain", "").endswith("gamer.com.tw")}
+    except WebDriverException:
+        return
+    jar.pop("ckBahamutCsrfToken", None)  # a fresh one is made for each sign-in
+    if not all(jar.get(name) for name in SESSION_COOKIES):
+        return
+    old = dict(p.strip().partition("=")[::2] for p in old_header.split(";") if "=" in p)
+    if jar == old:
+        log.info("Cookies unchanged")
+        return
+    with open(out, "w") as f:
+        f.write("; ".join(f"{k}={v}" for k, v in jar.items()))
+    log.info("Cookies changed; saved %d for the secret update", len(jar))
 
 
 def save_screenshot(driver: webdriver.Chrome) -> None:
@@ -274,7 +330,6 @@ def main() -> int:
         else:
             login(driver, WebDriverWait(driver, WAIT_TIMEOUT), account, password)
         daily_signin(driver)
-        save_refreshed_cookie(driver, (os.getenv("BAHARUNE") or "").strip())
         return 0
     except (LoginError, SigninError) as e:
         log.error("%s (url: %s)", e, driver.current_url)
@@ -285,6 +340,8 @@ def main() -> int:
         save_screenshot(driver)
         return 1
     finally:
+        if cookies:
+            save_cookies(driver, cookies)
         driver.quit()
 
 
