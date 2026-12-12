@@ -187,27 +187,73 @@ def login(driver: webdriver.Chrome, wait: WebDriverWait, account: str, password:
     verify_logged_in(driver)
 
 
-def load_session_cookies(driver: webdriver.Chrome, cookie_header: str) -> None:
+def parse_cookies(text: str) -> dict:
+    """Read cookies pasted in any common format into {name: value}.
+
+    Accepts a Cookie request header ("a=1; b=2", optionally prefixed "Cookie:"),
+    a JSON export from a cookie extension (list of {"name", "value"} or a
+    {name: value} object), a Netscape cookies.txt, or rows copied from the
+    DevTools Application > Cookies table (tab separated: name, value, domain...).
+    """
+    text = text.strip().lstrip("\ufeff")
+    if text[:1] in "[{":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            data = data.get("cookies", data)
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+        if isinstance(data, list):
+            return {c["name"]: str(c["value"]) for c in data
+                    if isinstance(c, dict) and "name" in c and "value" in c}
+    lines = [l for l in text.splitlines() if l.strip() and not l.startswith("# ")]
+    if any("\t" in l for l in lines):
+        jar = {}
+        for line in lines:
+            cols = line.split("\t")
+            if len(cols) >= 7 and cols[0].lstrip("#HttpOnly_").endswith("gamer.com.tw"):
+                jar[cols[5]] = cols[6]          # Netscape cookies.txt
+            elif len(cols) >= 2 and cols[0] not in ("Name", "名稱"):
+                jar[cols[0]] = cols[1]          # DevTools table rows
+        return jar
+    jar = {}
+    for part in " ".join(lines).replace("\n", ";").split(";"):
+        part = part.strip()
+        if part.lower().startswith("cookie:"):
+            part = part[7:].strip()
+        name, sep, value = part.partition("=")
+        if sep and name.strip():
+            jar[name.strip()] = value.strip()
+    return jar
+
+
+def describe_format(text: str) -> str:
+    """Say what the pasted cookie text looks like, without revealing values."""
+    text = text.strip()
+    return (f"{len(text)} chars, {len(text.splitlines())} lines, starts with"
+            f" {text[:1]!r}, contains '=': {'=' in text}, tabs: {chr(9) in text}")
+
+
+def load_session_cookies(driver: webdriver.Chrome, cookie_text: str) -> None:
     """Reuse a session from a browser where the login was already done.
 
     Logging in from CI looks like a new device every run (fresh VM, new IP),
     which makes Bahamut ask for a code sent by email. Injecting the cookies of
-    an already-verified session skips the login page entirely. cookie_header
-    is "name=value; name2=value2", e.g. "BAHAID=...; BAHARUNE=...".
+    an already-verified session skips the login page entirely.
     """
+    jar = parse_cookies(cookie_text)
+    if not jar:
+        raise LoginError(f"Could not read any cookies from the secret ({describe_format(cookie_text)})")
     # Selenium can only set cookies for the domain of the page that's open.
     driver.get(SIGNIN_API + "?action=2")
-    names = []
-    for part in cookie_header.split(";"):
-        name, sep, value = part.strip().partition("=")
-        if not sep or not name:
-            continue
+    for name, value in jar.items():
         driver.add_cookie({
             "name": name, "value": value, "domain": ".gamer.com.tw",
             "path": "/", "secure": True,
         })
-        names.append(name)
-    log.info("Loaded %d cookies: %s", len(names), ", ".join(names))
+    log.info("Loaded %d cookies: %s", len(jar), ", ".join(jar))
     verify_logged_in(driver)
 
 
@@ -293,7 +339,7 @@ def save_cookies(driver: webdriver.Chrome, old_header: str) -> None:
     jar.pop("ckBahamutCsrfToken", None)  # a fresh one is made for each sign-in
     if not all(jar.get(name) for name in SESSION_COOKIES):
         return
-    old = dict(p.strip().partition("=")[::2] for p in old_header.split(";") if "=" in p)
+    old = parse_cookies(old_header)
     if jar == old:
         log.info("Cookies unchanged")
         return
