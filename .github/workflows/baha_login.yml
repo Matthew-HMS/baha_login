@@ -6,7 +6,14 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '20 16 * * *'
+    # Experiment: run every 2 hours to see whether frequent use keeps the
+    # Bahamut session from expiring (it dies within a day when used daily).
+    - cron: '50 */2 * * *'
 
+# Runs write the BAHA_COOKIES secret; never let two overlap.
+concurrency:
+  group: baha-login
+  cancel-in-progress: false
 
 jobs:
   run_selenium:
@@ -60,7 +67,9 @@ jobs:
         path: failure.png
         if-no-files-found: ignore
 
+    # Only once a day, not on every 2-hourly run.
     - name: Create Dummy Commit
+      if: github.event_name != 'schedule' || github.event.schedule == '20 16 * * *'
       run: |
         echo "Dummy commit at $(date)" >> dummy_commit.log
         git config user.name "github-actions[bot]"
